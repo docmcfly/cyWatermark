@@ -2,19 +2,25 @@
   "name": "cylancer/cy_watermark",
   "type": "typo3-cms-extension",
   "license": "GPL-2.0-or-later",
-  "description": "Creates news from mails",
+  "description": "Watermarks for frontend images - Stamps watermarks into processed frontend images, configured per image or per category. The original files stay unchanged.",
+  "keywords": [
+    "TYPO3",
+    "extension",
+    "watermark",
+    "image",
+    "FAL"
+  ],
   "authors": [
     {
       "name": "C. Gogolin",
+      "email": "service@cylancer.net",
       "role": "Developer"
-    },
-    {
-      "name": "C. Gogolin",
-      "role": "Product Manager"
     }
   ],
   "require": {
-    "typo3/cms-core": "^13.4"
+    "php": "^8.2",
+    "ext-gd": "*",
+    "typo3/cms-core": "^14.3"
   },
   "autoload": {
     "psr-4": {
@@ -23,7 +29,11 @@
   },
   "extra": {
     "typo3/cms": {
-      "extension-key": "cywatermark"
+      "extension-key": "cy_watermark",
+      "version": "1.1.4",
+      "Package": {
+        "providesPackages": {}
+      }
     }
   }
 }

@@ -6,8 +6,9 @@ namespace Cylancer\CyWatermark\Service;
 
 use Cylancer\CyWatermark\Domain\Model\Position;
 use Cylancer\CyWatermark\Domain\Model\SourceOption;
-use Exception;
+use Psr\Log\LoggerAwareInterface;
 use Psr\Log\LoggerAwareTrait;
+use TYPO3\CMS\Core\Cache\CacheManager;
 use TYPO3\CMS\Core\Database\Connection;
 use TYPO3\CMS\Core\Database\ConnectionPool;
 use TYPO3\CMS\Core\Resource\File;
@@ -16,141 +17,265 @@ use TYPO3\CMS\Core\Resource\FileRepository;
 use TYPO3\CMS\Core\Resource\ProcessedFile;
 use TYPO3\CMS\Core\Resource\ProcessedFileRepository;
 use TYPO3\CMS\Core\SingletonInterface;
-use TYPO3\CMS\Core\Utility\GeneralUtility;
 
-
-
-final class WatermarkService implements SingletonInterface
+/**
+ *
+ * This file is part of the "cy_watermark" Extension for TYPO3 CMS.
+ *
+ * For the full copyright and license information, please read the
+ * LICENSE.txt file that was distributed with this source code.
+ *
+ * (c) 2025-2026 C. Gogolin <service@cylancer.net>
+ *
+ */
+final class WatermarkService implements SingletonInterface, LoggerAwareInterface
 {
-
     use LoggerAwareTrait;
 
-    private Connection $categoriesConnection;
-    private FileRepository $fileRepository;
+    private const PADDING = 10;
+
+    /**
+     * PNG filter names allowed in the extension setting "image_save_options" (key "filter").
+     */
+    private const PNG_FILTERS = [
+        'NO_FILTER' => PNG_NO_FILTER,
+        'FILTER_NONE' => PNG_FILTER_NONE,
+        'FILTER_SUB' => PNG_FILTER_SUB,
+        'FILTER_UP' => PNG_FILTER_UP,
+        'FILTER_AVG' => PNG_FILTER_AVG,
+        'FILTER_PAETH' => PNG_FILTER_PAETH,
+        'ALL_FILTERS' => PNG_ALL_FILTERS,
+    ];
 
     public function __construct(
         private readonly ConnectionPool $connectionPool,
+        private readonly FileRepository $fileRepository,
         private readonly ProcessedFileRepository $processedFileRepository,
+        private readonly CacheManager $cacheManager,
+    ) {}
 
-    ) {
-        $this->categoriesConnection = $this->connectionPool->getConnectionForTable('sys_category_record_mm');
-        $this->fileRepository = GeneralUtility::makeInstance(FileRepository::class);
+    public function getSourceOption(File $file): ?SourceOption
+    {
+        $source = $file->getMetaData()->get()['tx_cywatermark_watermark_source'] ?? null;
+        return $source === null || $source === '' ? null : SourceOption::tryFrom((int)$source);
+    }
+
+    public function process(ProcessedFile $processedFile): void
+    {
+        $originalFile = $processedFile->getOriginalFile();
+        switch ($this->getSourceOption($originalFile)) {
+            case SourceOption::CATEGORY:
+                foreach ($this->getCategoryWatermarkSettings($originalFile) as $setting) {
+                    $this->addWatermark(
+                        $processedFile,
+                        (int)$setting['tx_cywatermark_watermark_file'],
+                        $setting['tx_cywatermark_watermark_position'],
+                        $setting['tx_cywatermark_watermark_relative_size']
+                    );
+                }
+                return;
+            case SourceOption::IMAGE:
+                $watermarkUid = $this->getFileWatermarkUid($originalFile);
+                if ($watermarkUid !== null) {
+                    $metaData = $originalFile->getMetaData()->get();
+                    $this->addWatermark(
+                        $processedFile,
+                        $watermarkUid,
+                        $metaData['tx_cywatermark_watermark_position'] ?? null,
+                        $metaData['tx_cywatermark_watermark_relative_size'] ?? null
+                    );
+                }
+                return;
+            default:
+                // SourceOption::NONE or no/unknown value: no watermark
+                return;
+        }
+    }
+
+    public static function isSupportedMimeType(string $mimeType): bool
+    {
+        $supportedMimeTypes = (string)Configuration::get('mime_types');
+        if ($supportedMimeTypes === '') {
+            return false;
+        }
+        $supportedMimeTypes = array_map('trim', explode(',', strtolower($supportedMimeTypes)));
+        return in_array(strtolower($mimeType), $supportedMimeTypes, true);
     }
 
     /**
-     * @param FileInterface|File $originalFile
+     * @return list<array{uid: int, tx_cywatermark_watermark_file: int, tx_cywatermark_watermark_relative_size: ?int, tx_cywatermark_watermark_position: int}>
      */
-    public function process(ProcessedFile $originalProcessFile): void
+    public function getCategoryWatermarkSettings(File $file): array
     {
+        $metaDataUid = (int)($file->getMetaData()->get()['uid'] ?? 0);
+        if ($metaDataUid === 0) {
+            return [];
+        }
 
-        $originalFile = $originalProcessFile->getOriginalFile();
+        $queryBuilder = $this->connectionPool->getQueryBuilderForTable('sys_category_record_mm');
+        $categoryUids = $queryBuilder
+            ->select('uid_local')
+            ->from('sys_category_record_mm')
+            ->where(
+                $queryBuilder->expr()->eq('tablenames', $queryBuilder->createNamedParameter('sys_file_metadata')),
+                $queryBuilder->expr()->eq('fieldname', $queryBuilder->createNamedParameter('categories')),
+                $queryBuilder->expr()->eq('uid_foreign', $queryBuilder->createNamedParameter($metaDataUid, Connection::PARAM_INT))
+            )
+            ->executeQuery()
+            ->fetchFirstColumn();
+        if ($categoryUids === []) {
+            return [];
+        }
 
-        if ($originalFile->hasProperty("tx_cywatermark_watermark_source")) {
-            switch (SourceOption::tryFrom($originalFile->getProperty("tx_cywatermark_watermark_source"))) {
-                case SourceOption::NONE:
-                    return;
-                case SourceOption::CATEGORY:
-                    $watermarkSettings = $this->get_category_watermark_settings($originalFile);
-                    if (!empty($watermarkSettings)) {
-                        foreach ($watermarkSettings as $watermarkSetting) {
-                            $wm = $this->fileRepository->findByUid($watermarkSetting['tx_cywatermark_watermark_file']);
-                            $this->addWatermark(
-                                $originalProcessFile,
-                                $wm,
-                                Position::tryFrom($watermarkSetting["tx_cywatermark_watermark_position"]),
-                                $watermarkSetting["tx_cywatermark_watermark_relative_size"]
-                            );
-                        }
-                    }
-                    return;
-                case SourceOption::IMAGE:
-                    $wmUid = $this->get_file_watermark_uid($originalFile);
-                    if ($wmUid === false) {
-                        return;
-                    }
-                    $wm = $this->fileRepository->findByUid($wmUid);
-                    $this->addWatermark(
-                        $originalProcessFile,
-                        $wm,
-                        Position::tryFrom($originalFile->getProperty("tx_cywatermark_watermark_position")),
-                        !$originalFile->hasProperty("tx_cywatermark_watermark_relative_size") || $originalFile->getProperty("tx_cywatermark_watermark_relative_size") == null
-                        ? null
-                        : intval($originalFile->getProperty("tx_cywatermark_watermark_relative_size"))
-                    );
-                    return;
+        $queryBuilder = $this->connectionPool->getQueryBuilderForTable('sys_category');
+        return $queryBuilder
+            ->select(
+                'sc.uid AS uid',
+                'sfr.uid_local AS tx_cywatermark_watermark_file',
+                'sc.tx_cywatermark_watermark_relative_size AS tx_cywatermark_watermark_relative_size',
+                'sc.tx_cywatermark_watermark_position AS tx_cywatermark_watermark_position'
+            )
+            ->from('sys_category', 'sc')
+            ->join(
+                'sc',
+                'sys_file_reference',
+                'sfr',
+                (string)$queryBuilder->expr()->and(
+                    $queryBuilder->expr()->eq('sfr.uid_foreign', $queryBuilder->quoteIdentifier('sc.uid')),
+                    $queryBuilder->expr()->eq('sfr.tablenames', $queryBuilder->createNamedParameter('sys_category')),
+                    $queryBuilder->expr()->eq('sfr.fieldname', $queryBuilder->createNamedParameter('tx_cywatermark_watermark_file'))
+                )
+            )
+            ->where(
+                $queryBuilder->expr()->in('sc.uid', $queryBuilder->createNamedParameter(array_map('intval', $categoryUids), Connection::PARAM_INT_ARRAY))
+            )
+            ->executeQuery()
+            ->fetchAllAssociative();
+    }
 
-                default:
-                    throw new Exception("tx_cywatermark_watermark_source = " . $originalFile . " is not supported");
+    public function getFileWatermarkUid(File $file): ?int
+    {
+        $metaDataUid = (int)($file->getMetaData()->get()['uid'] ?? 0);
+        if ($metaDataUid === 0) {
+            return null;
+        }
+
+        $queryBuilder = $this->connectionPool->getQueryBuilderForTable('sys_file_reference');
+        $uid = $queryBuilder
+            ->select('uid_local')
+            ->from('sys_file_reference')
+            ->where(
+                $queryBuilder->expr()->eq('uid_foreign', $queryBuilder->createNamedParameter($metaDataUid, Connection::PARAM_INT)),
+                $queryBuilder->expr()->eq('tablenames', $queryBuilder->createNamedParameter('sys_file_metadata')),
+                $queryBuilder->expr()->eq('fieldname', $queryBuilder->createNamedParameter('tx_cywatermark_watermark_file'))
+            )
+            ->executeQuery()
+            ->fetchOne();
+        return $uid === false ? null : (int)$uid;
+    }
+
+    public function clearProcessedFileCacheFromCategory(int $categoryUid): void
+    {
+        $queryBuilder = $this->connectionPool->getQueryBuilderForTable('sys_category_record_mm');
+        $fileUids = $queryBuilder
+            ->select('sfm.file')
+            ->from('sys_category_record_mm', 'crm')
+            ->join('crm', 'sys_file_metadata', 'sfm', $queryBuilder->expr()->eq('crm.uid_foreign', $queryBuilder->quoteIdentifier('sfm.uid')))
+            ->where(
+                $queryBuilder->expr()->eq('crm.tablenames', $queryBuilder->createNamedParameter('sys_file_metadata')),
+                $queryBuilder->expr()->eq('crm.uid_local', $queryBuilder->createNamedParameter($categoryUid, Connection::PARAM_INT))
+            )
+            ->executeQuery()
+            ->fetchFirstColumn();
+        $this->clearProcessedFileCacheOfFiles($fileUids);
+    }
+
+    public function clearProcessedFileCacheFromFileMetaData(int $metaDataUid): void
+    {
+        $queryBuilder = $this->connectionPool->getQueryBuilderForTable('sys_file_metadata');
+        $fileUids = $queryBuilder
+            ->select('file')
+            ->from('sys_file_metadata')
+            ->where(
+                $queryBuilder->expr()->eq('uid', $queryBuilder->createNamedParameter($metaDataUid, Connection::PARAM_INT))
+            )
+            ->executeQuery()
+            ->fetchFirstColumn();
+        $this->clearProcessedFileCacheOfFiles($fileUids);
+    }
+
+    /**
+     * Removes the processed files of the given files and flushes the pages which show them.
+     */
+    private function clearProcessedFileCacheOfFiles(array $fileUids): void
+    {
+        $fileUids = array_values(array_unique(array_map('intval', $fileUids)));
+        if ($fileUids === []) {
+            return;
+        }
+
+        $queryBuilder = $this->connectionPool->getQueryBuilderForTable('sys_file_processedfile');
+        $processedFileUids = $queryBuilder
+            ->select('uid')
+            ->from('sys_file_processedfile')
+            ->where(
+                $queryBuilder->expr()->in('original', $queryBuilder->createNamedParameter($fileUids, Connection::PARAM_INT_ARRAY))
+            )
+            ->executeQuery()
+            ->fetchFirstColumn();
+        $this->deleteProcessedFiles($processedFileUids);
+
+        // Pages are only tagged with these tags if the feature "frontend.cache.autoTagging" is enabled.
+        $this->cacheManager->flushCachesInGroupByTags(
+            'pages',
+            array_map(static fn(int $fileUid): string => 'sys_file_' . $fileUid, $fileUids)
+        );
+    }
+
+    private function deleteProcessedFiles(array $processedFileUids): void
+    {
+        foreach ($processedFileUids as $uid) {
+            try {
+                $processedFile = $this->processedFileRepository->findByUid((int)$uid);
+                if ($processedFile->usesOriginalFile()) {
+                    // There is no file to delete, but the record would keep delivering the original.
+                    $this->processedFileRepository->remove($processedFile);
+                } else {
+                    $processedFile->delete(true);
+                }
+            } catch (\Throwable $e) {
+                $this->logger?->warning(
+                    \sprintf('Failed to remove processed file with uid %d.', (int)$uid),
+                    ['exception' => $e]
+                );
             }
         }
     }
 
-    public static function createImage(ProcessedFile|File $file): bool|\GdImage
+    private function addWatermark(ProcessedFile $processedFile, int $watermarkFileUid, mixed $position, mixed $relativeSize): void
     {
-        if ($file->isImage()) {
-            $filePath = $file->getStorage()->getConfiguration()['basePath'] . $file->getIdentifier();
-            switch (strtolower($file->getExtension())) {
-                case 'jpg':
-                case 'jpeg':
-                    return imagecreatefromjpeg($filePath);
-                case 'png':
-                    return imagecreatefrompng($filePath);
-                case 'bmp':
-                    return imagecreatefrombmp($filePath);
-                case 'gif':
-                    return imagecreatefromgif($filePath);
-                case 'webp':
-                    return imagecreatefromwebp($filePath);
-            }
+        try {
+            $watermarkFile = $this->fileRepository->findByUid($watermarkFileUid);
+        } catch (\Throwable $e) {
+            $this->logger?->warning(
+                \sprintf('Watermark file with uid %d not found, image "%s" stays without watermark.', $watermarkFileUid, $processedFile->getIdentifier()),
+                ['exception' => $e]
+            );
+            return;
         }
-        return false;
-    }
+        $position = Position::tryFrom((int)$position) ?? Position::BOTTOM_RIGHT;
+        $relativeSize = $relativeSize === null || $relativeSize === '' ? null : (int)$relativeSize;
 
-
-    public static function saveImage($image, ProcessedFile $processedFile): bool|string
-    {
-        if ($processedFile->isImage()) {
-            /** @var string $localProcessingFile */
-            $localProcessingFile = $processedFile->getForLocalProcessing(true);
-            $extension = strtolower($processedFile->getExtension());
-            switch ($extension) {
-                case 'jpg':
-                case 'jpeg':
-                    imagejpeg($image, $localProcessingFile, WatermarkService::getImageSaveQuality("jpeg"));
-                    return $localProcessingFile;
-                case 'png':
-                    imagepng($image, $localProcessingFile, WatermarkService::getImageSaveQuality("png"), WatermarkService::getPngSaveFilter());
-                    return $localProcessingFile;
-                case 'bmp':
-                    imagebmp($image, $localProcessingFile, WatermarkService::getImageSaveCompress("bmp"));
-                    return $localProcessingFile;
-                case 'gif':
-                    imagegif($image, $localProcessingFile);
-                    return $localProcessingFile;
-                case 'webp':
-                    imagewebp($image, $localProcessingFile, WatermarkService::getImageSaveQuality("png"));
-                    return $localProcessingFile;
-                default:
-                    throw new Exception("Not supported image format: $extension");
-            }
+        $background = self::createImage($processedFile);
+        $watermark = self::createImage($watermarkFile);
+        if ($background === null || $watermark === null) {
+            $this->logger?->warning(\sprintf(
+                'Could not read image "%s" or watermark "%s", no watermark added.',
+                $processedFile->getIdentifier(),
+                $watermarkFile->getIdentifier()
+            ));
+            return;
         }
-        return false;
-    }
-
-
-    private function addWatermark(
-        ProcessedFile $processedFile,
-        File $watermarkFile,
-        Position $position,
-        ?int $relativeSize
-
-    ): void {
-
-        $padding = 10;
-
-        $background = $this->createImage($processedFile);
-
-        $watermark = $this->createImage($watermarkFile);
         imagealphablending($watermark, true);
 
         $bgWidth = imagesx($background);
@@ -158,239 +283,114 @@ final class WatermarkService implements SingletonInterface
         $target = imagecreatetruecolor($bgWidth, $bgHeight);
         imagealphablending($target, true);
 
-        if ($position == Position::DIAGONAL_SLASH) { // rotate right
-            $watermark = imagerotate($watermark, rad2deg(atan($bgHeight / $bgWidth)), imageColorAllocateAlpha($watermark, 0, 0, 0, 127));
-        } else if ($position == Position::DIAGONAL_BACKSLASH) { // rotate left
-            $watermark = imagerotate($watermark, -rad2deg(atan($bgHeight / $bgWidth)), imageColorAllocateAlpha($watermark, 0, 0, 0, 127));
+        if ($position === Position::DIAGONAL_SLASH || $position === Position::DIAGONAL_BACKSLASH) {
+            $angle = rad2deg(atan($bgHeight / $bgWidth));
+            $watermark = imagerotate(
+                $watermark,
+                $position === Position::DIAGONAL_SLASH ? $angle : -$angle,
+                imagecolorallocatealpha($watermark, 0, 0, 0, 127)
+            );
         }
         $wmWidth = imagesx($watermark);
         $wmHeight = imagesy($watermark);
-        if ($relativeSize != null && $relativeSize > 0) {
-
-            $bgXPlace = ($bgWidth - (2 * $padding)) * $relativeSize / 100;
-            $bgYPlace = ($bgHeight - (2 * $padding)) * $relativeSize / 100;
-
-            $scaleX = $bgXPlace / $wmWidth;
-            $scaleY = $bgYPlace / $wmHeight;
-
-            $scale = min($scaleX, $scaleY);
-            $wmWidth = (int) round($wmWidth * $scale);
-            $wmHeight = (int) round(num: $wmHeight * $scale);
+        if ($relativeSize !== null && $relativeSize > 0) {
+            $scale = min(
+                ($bgWidth - 2 * self::PADDING) * $relativeSize / 100 / $wmWidth,
+                ($bgHeight - 2 * self::PADDING) * $relativeSize / 100 / $wmHeight
+            );
+            $wmWidth = max(1, (int)round($wmWidth * $scale));
+            $wmHeight = max(1, (int)round($wmHeight * $scale));
             $watermark = imagescale($watermark, $wmWidth, $wmHeight);
         }
 
-
-
-        switch ($position) {
-            case Position::TOP_LEFT: // top left
-                $posX = $padding;
-                $posY = $padding;
-                break;
-            case Position::TOP_RIGHT:// top right
-                $posX = $bgWidth - $wmWidth - $padding;
-                $posY = $padding;
-                break;
-            case Position::BOTTOM_LEFT: // bottom left
-                $posX = $padding;
-                $posY = $bgHeight - $wmHeight - $padding;
-                break;
-            case Position::BOTTOM_RIGHT: // bottom right
-                $posX = $bgWidth - $wmWidth - $padding;
-                $posY = $bgHeight - $wmHeight - $padding;
-                break;
-            case Position::CENTER: // center
-            case Position::DIAGONAL_SLASH: // diagonal slash
-            case Position::DIAGONAL_BACKSLASH: // diagonal backslash
-                $posX = (($bgWidth - $wmWidth) / 2) - $padding;
-                $posY = (($bgHeight - $wmHeight) / 2) - $padding;
-                break;
-        }
-
+        [$posX, $posY] = match ($position) {
+            Position::TOP_LEFT => [self::PADDING, self::PADDING],
+            Position::TOP_RIGHT => [$bgWidth - $wmWidth - self::PADDING, self::PADDING],
+            Position::BOTTOM_LEFT => [self::PADDING, $bgHeight - $wmHeight - self::PADDING],
+            Position::BOTTOM_RIGHT => [$bgWidth - $wmWidth - self::PADDING, $bgHeight - $wmHeight - self::PADDING],
+            // Center, diagonal slash and diagonal backslash: exactly in the middle
+            default => [($bgWidth - $wmWidth) / 2, ($bgHeight - $wmHeight) / 2],
+        };
 
         imagecopy($target, $background, 0, 0, 0, 0, $bgWidth, $bgHeight);
-        imagecopy($target, $watermark, intval($posX), intval($posY), 0, 0, $wmWidth, $wmHeight);
+        imagecopy($target, $watermark, (int)round($posX), (int)round($posY), 0, 0, $wmWidth, $wmHeight);
 
-        $processedFile->updateWithLocalFile($this->saveImage($target, $processedFile));
+        $localFile = $this->saveImage($target, $processedFile);
+        if ($localFile !== null) {
+            $processedFile->updateWithLocalFile($localFile);
+        }
 
         imagedestroy($target);
         imagedestroy($background);
         imagedestroy($watermark);
     }
 
-
-    public function get_category_watermark_settings(File $file): bool|array
+    private static function createImage(FileInterface $file): ?\GdImage
     {
-        $categoryUids = $this->categoriesConnection->createQueryBuilder()
-            ->select('uid_local')
-            ->from('sys_category_record_mm')
-            ->where('tablenames = :table')
-            ->andWhere('uid_foreign = :uid')
-            ->setParameters([
-                'table' => 'sys_file_metadata',
-                'uid' => $file->getMetaData()->get()['uid'],
-            ])
-            ->executeQuery()
-            ->fetchFirstColumn();
+        $filePath = $file->getForLocalProcessing(false);
+        $image = match (strtolower($file->getExtension())) {
+            'jpg', 'jpeg' => imagecreatefromjpeg($filePath),
+            'png' => imagecreatefrompng($filePath),
+            'bmp' => imagecreatefrombmp($filePath),
+            'gif' => imagecreatefromgif($filePath),
+            'webp' => imagecreatefromwebp($filePath),
+            default => false,
+        };
+        return $image === false ? null : $image;
+    }
 
+    private function saveImage(\GdImage $image, ProcessedFile $processedFile): ?string
+    {
+        $localFile = $processedFile->getForLocalProcessing(true);
+        $type = strtolower($processedFile->getExtension());
+        $options = $this->getImageSaveOptions($type === 'jpg' ? 'jpeg' : $type);
+        $quality = (int)($options['quality'] ?? -1);
+        $success = match ($type) {
+            'jpg', 'jpeg' => imagejpeg($image, $localFile, $quality),
+            'png' => imagepng($image, $localFile, $quality, $this->getPngFilter($options)),
+            'bmp' => imagebmp($image, $localFile, (bool)($options['compressed'] ?? true)),
+            'gif' => imagegif($image, $localFile),
+            'webp' => imagewebp($image, $localFile, $quality),
+            default => false,
+        };
+        if (!$success) {
+            $this->logger?->warning(\sprintf('Could not save image "%s" (type "%s").', $processedFile->getIdentifier(), $type));
+            return null;
+        }
+        return $localFile;
+    }
 
-        if (empty($categoryUids)) {
+    /**
+     * Options of one image type from the extension setting "image_save_options" (JSON).
+     */
+    private function getImageSaveOptions(string $type): array
+    {
+        $imageSaveOptions = (string)Configuration::get('image_save_options');
+        if ($imageSaveOptions === '') {
             return [];
         }
-        return $this->categoriesConnection->createQueryBuilder()
-            ->select('sc.uid AS uid', 'sfr.uid_local AS tx_cywatermark_watermark_file', 'sc.tx_cywatermark_watermark_relative_size AS tx_cywatermark_watermark_relative_size', 'sc.tx_cywatermark_watermark_position AS tx_cywatermark_watermark_position')
-            ->from('sys_category', 'sc')
-            ->join('sc', 'sys_file_reference', 'sfr', 'sc.uid = sfr.uid_foreign AND sfr.tablenames = :table AND sfr.fieldname = :fieldname')
-            ->where('sc.uid IN (' . implode(',', $categoryUids) . ')')
-            ->setParameters([
-                'table' => 'sys_category',
-                'fieldname' => 'tx_cywatermark_watermark_file',
-            ])
-            ->executeQuery()
-            ->fetchAllAssociative();
-    }
-
-    public function get_file_watermark_uid(File $source): bool|int
-    {
-        return $this->categoriesConnection->createQueryBuilder()
-            ->select('uid_local AS uid')
-            ->from('sys_file_reference')
-            ->where('uid_foreign = :source_file_uid')
-            ->andWhere('tablenames = :table')
-            ->andWhere('fieldname = :fieldname')
-            ->setParameters([
-                'table' => 'sys_file_metadata',
-                'fieldname' => 'tx_cywatermark_watermark_file',
-                'source_file_uid' => $source->getMetaData()->get()['uid'],
-            ])
-            ->executeQuery()
-            ->fetchOne();
-    }
-
-    public static function isSupportedMimeType(string $mimeType): bool
-    {
-        $supportedMimeTypes = (string) Configuration::get('mime_types');
-        if (!empty($supportedMimeTypes)) {
-            return \in_array(\strtolower($mimeType), \explode(',', \strtolower($supportedMimeTypes)), true);
+        $options = json_decode($imageSaveOptions, true);
+        if (!is_array($options)) {
+            $this->logger?->warning('The extension setting "image_save_options" is not valid JSON, default values are used.');
+            return [];
         }
-        return false;
+        return is_array($options[$type] ?? null) ? $options[$type] : [];
     }
 
-    private static function getImageSaveSettings(string $type): array|bool
+    private function getPngFilter(array $options): int
     {
-        $imageSaveOptions = (string) Configuration::get('image_save_options');
-        if (!empty($imageSaveOptions)) {
-            $tmp = json_decode($imageSaveOptions, true);
-            return isset($mp[$type]) ? $tmp[$type] : [];
+        $filter = strtoupper((string)($options['filter'] ?? ''));
+        if ($filter === '') {
+            return -1;
         }
-        return false;
-    }
-
-
-    private static function getImageSaveQuality(string $type): int
-    {
-        $imageSaveOptions = WatermarkService::getImageSaveSettings($type);
-        return isset($imageSaveOptions['quality']) ? intval($imageSaveOptions['quality']) : -1;
-    }
-
-
-    private static function getImageSaveCompress(string $type): bool
-    {
-        $imageSaveOptions = WatermarkService::getImageSaveSettings($type);
-        return isset($imageSaveOptions['compress']) ? boolval($imageSaveOptions['compress']) : false;
-    }
-
-
-    private static function getPngSaveFilter(): int
-    {
-        $imageSaveOptions = WatermarkService::getImageSaveSettings('png');
-        if (isset($imageSaveOptions['filter'])) {
-            switch ($imageSaveOptions['filter']) {
-                case 'FILTER_NONE':
-                    return PNG_FILTER_NONE;
-                case 'FILTER_SUB':
-                    return PNG_FILTER_SUB;
-                case 'FILTER_UP':
-                    return PNG_FILTER_UP;
-                case 'FILTER_AVG':
-                    return PNG_FILTER_AVG;
-                case 'FILTER_PAETH':
-                    return PNG_FILTER_PAETH;
-                case 'ALL_FILTERS':
-                    return PNG_ALL_FILTERS;
-                default:
-                    throw new Exception("Filter: " . $imageSaveOptions['filter'] . ' not supported.');
-            }
+        if (!isset(self::PNG_FILTERS[$filter])) {
+            $this->logger?->warning(\sprintf(
+                'Unknown PNG filter "%s" in extension setting "image_save_options", allowed: %s.',
+                $filter,
+                implode(', ', array_keys(self::PNG_FILTERS))
+            ));
+            return -1;
         }
-        return PNG_FILTER_NONE;
-    }
-
-
-    public function clearProcessedFileCacheFromCategory($categoryUid): void
-    { 
-        $queryBuilder = $this->connectionPool->getQueryBuilderForTable('sys_category_record_mm');
-        $result = $queryBuilder
-            ->select('sfpf.uid')
-            ->from('sys_category_record_mm', 'crm')
-            ->join(
-                'crm',
-                'sys_file_metadata',
-                'sfm',
-                $queryBuilder->expr()->eq('crm.uid_foreign', $queryBuilder->quoteIdentifier('sfm.uid'))
-            )
-            ->join(
-                'sfm',
-                'sys_file',
-                'sf',
-                $queryBuilder->expr()->eq('sf.uid', $queryBuilder->quoteIdentifier('sfm.file'))
-            )
-            ->join(
-                'sf',
-                'sys_file_processedfile',
-                'sfpf',
-                $queryBuilder->expr()->eq('sfpf.original', $queryBuilder->quoteIdentifier('sf.uid'))
-            )
-            ->where("tablenames = 'sys_file_metadata'")
-            ->andWhere($queryBuilder->expr()->eq(
-                'crm.uid_local',
-                $queryBuilder->createNamedParameter($categoryUid)
-            ))
-            ->executeQuery()
-            ->fetchFirstColumn();
-        if (!empty($result)) {
-            foreach ($result as $uid) {
-                $this->processedFileRepository->findByUid($uid)->delete(true);
-            }
-        }
-    }
-
-    public function clearProcessedFileCacheFromFileMetaData($metaDataUid)
-    {
-        $queryBuilder = $this->connectionPool->getQueryBuilderForTable('sys_category_record_mm');
-        $result = $queryBuilder
-            ->select('sfpf.uid')
-            ->from('sys_file_metadata', 'sfm')
-            ->join(
-                'sfm',
-                'sys_file',
-                'sf',
-                $queryBuilder->expr()->eq('sf.uid', $queryBuilder->quoteIdentifier('sfm.file'))
-            )
-            ->join(
-                'sf',
-                'sys_file_processedfile',
-                'sfpf',
-                $queryBuilder->expr()->eq('sfpf.original', $queryBuilder->quoteIdentifier('sf.uid'))
-            )
-            ->where($queryBuilder->expr()->eq(
-                'sfm.uid',
-                $queryBuilder->createNamedParameter($metaDataUid)
-            ))
-            ->executeQuery()
-            ->fetchFirstColumn();
-        if (!empty($result)) {
-            foreach ($result as $uid) {
-                $this->processedFileRepository->findByUid($uid)->delete(true);
-            }
-        }
+        return self::PNG_FILTERS[$filter];
     }
 }

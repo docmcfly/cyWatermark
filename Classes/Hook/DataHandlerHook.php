@@ -5,6 +5,16 @@ use Cylancer\CyWatermark\Service\WatermarkService;
 use TYPO3\CMS\Core\DataHandling\DataHandler;
 use TYPO3\CMS\Core\SingletonInterface;
 
+/**
+ *
+ * This file is part of the "cy_watermark" Extension for TYPO3 CMS.
+ *
+ * For the full copyright and license information, please read the
+ * LICENSE.txt file that was distributed with this source code.
+ *
+ * (c) 2025-2026 C. Gogolin <service@cylancer.net>
+ *
+ */
 class DataHandlerHook implements SingletonInterface
 {
 
@@ -31,9 +41,9 @@ class DataHandlerHook implements SingletonInterface
   ): void {
     if ($status === 'update') {
       if ($table === 'sys_category' && $this->watermarksFieldChanged($fields)) {
-        $this->watermarkService->clearProcessedFileCacheFromCategory($recordUid);
+        $this->watermarkService->clearProcessedFileCacheFromCategory((int)$recordUid);
       } elseif ($table === 'sys_file_metadata' && ($this->watermarksFieldChanged($fields)|| $this->categoriesChanged($fields))) {
-        $this->watermarkService->clearProcessedFileCacheFromFileMetaData($recordUid);
+        $this->watermarkService->clearProcessedFileCacheFromFileMetaData((int)$recordUid);
       }
     }
   }
